@@ -1,0 +1,276 @@
+# Main configuration for the Lahore PM2.5 forecasting project.
+# Freeze this file (especially `splits`) before the interim submission.
+
+city: Lahore
+latitude: 31.5204
+longitude: 74.3587
+search_radius_m: 25000        # OpenAQ v3 maximum is 25 km
+start_date: "2019-01-01"
+end_date: "2025-03-05"        # US Diplomatic Post Lahore stopped reporting 2025-03-04
+timezone_local: Asia/Karachi
+
+paths:
+  raw_dir: data/raw
+  processed_dir: data/processed
+  results_dir: results
+
+station:
+  # Leave empty to auto-select the single PM2.5 sensor with the most valid hours.
+  # After inspecting data/raw/openaq_locations.csv you can pin specific sensor IDs.
+  sensor_ids: [25135]          # US Diplomatic Post: Lahore (reference-grade monitor, 2019-05 .. 2025-03)
+  aggregation: best_single     # best_single | median  (median across sensor_ids)
+
+qc:
+  min_valid: 0                 # µg/m³; values below are invalid
+  max_valid: 1000              # µg/m³; values above are treated as sensor error
+  stuck_hours: 6               # identical value for >= N consecutive hours -> flagged invalid
+  spike_ratio: 4.0             # value > ratio * rolling 24h median AND jump > spike_jump -> flagged (kept)
+  spike_jump: 200
+  smog_threshold: 150          # µg/m³; "smog hour" (US AQI 'Unhealthy' and above roughly)
+  extreme_threshold: 250       # µg/m³; "hazardous/extreme hour" used for extreme-event recall
+
+# Chronological, frozen splits (by forecast issue time). Every sample's full input
+# window AND target window must lie inside one split, so there is no overlap/leakage.
+splits:
+  train_end: "2023-09-30 23:00"   # train: start .. Sep 2023
+  val_end:   "2024-09-30 23:00"   # val:   Oct 2023 .. Sep 2024 (one full smog season)
+                                  # test:  Oct 2024 .. Mar 2025 (unseen 2024-25 smog season)
+
+window:
+  lookback: 72                 # hours of history fed to the model
+  horizon: 24                  # model predicts t+1 .. t+24
+  report_horizons: [6, 12, 24]
+
+training:
+  epochs: 40
+  batch_size: 256
+  lr: 0.001
+  weight_decay: 0.0001
+  patience: 6                  # early stopping on validation loss
+  seeds: [0, 1, 2]
+  huber_delta: 1.0             # in standardized units
+  quantiles: [0.1, 0.5, 0.9]
+  num_workers: 0
+
+robustness:
+  # At test time, randomly delete this fraction of PM2.5 *input* observations
+  # (targets untouched) to measure robustness to missing observations.
+  drop_rates: [0.0, 0.2, 0.4]
+
+# ---------------------------------------------------------------------------
+# Experiments. Baselines + main models + controlled ablations.
+# Each ablation changes exactly ONE factor relative to `transformer_full`.
+# ---------------------------------------------------------------------------
+experiments:
+  # --- baselines ---
+  - name: persistence
+    type: persistence
+  - name: ridge
+    type: ridge
+    use_weather: true
+    use_mask: true
+  - name: lstm_plain              # "plain LSTM": no weather, no missingness info, MSE
+    type: neural
+    arch: lstm
+    use_weather: false
+    use_mask: false
+    loss: mse
+  # --- main models ---
+  - name: lstm_full
+    type: neural
+    arch: lstm
+    use_weather: true
+    use_mask: true
+    loss: quantile
+  - name: transformer_full        # proposed model
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: quantile
+  # --- ablations of transformer_full ---
+  - name: abl_no_weather
+    type: neural
+    arch: transformer
+    use_weather: false
+    use_mask: true
+    loss: quantile
+  - name: abl_no_mask
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: false
+    loss: quantile
+  - name: abl_mse_loss            # removes robust/quantile loss
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: mse
+  - name: abl_huber_loss          # robust point loss (no intervals)
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: huber
+
+  # --- targeted improvements (added after interim, from failure analysis) ---
+  # Failure 1: forecasts collapse toward typical values; hours > 400 under-forecast by ~200.
+  #   Fix: model log(1 + PM2.5) so the huge range of smog values is compressed.
+  # Failure 2: test winter (2024-25) is far more polluted than training (distribution shift).
+  #   Fix: after choosing epochs on validation, retrain on train + validation (2023-24 winter).
+  - name: imp_log
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    log_target: true
+  - name: imp_refit
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    refit_train_val: true
+  - name: imp_log_refit
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    log_target: true
+    refit_train_val: true
+  - name: lstm_log_refit
+    type: neural
+    arch: lstm
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    log_target: true
+    refit_train_val: true
+  # fair comparison: baselines given the same extra (train + val) data
+  - name: ridge_refit
+    type: ridge
+    use_weather: true
+    use_mask: true
+    refit_train_val: true
+  - name: lstm_plain_refit
+    type: neural
+    arch: lstm
+    use_weather: false
+    use_mask: false
+    loss: mse
+    refit_train_val: true
+
+  # --- tail fixes (added after the second failure analysis) ---
+  # Sanity checks for the report (cheap, deterministic):
+  - name: ridge_noweather_refit
+    type: ridge
+    use_weather: false
+    use_mask: true
+    refit_train_val: true
+  - name: ridge_trend_refit
+    type: ridge
+    use_weather: true
+    use_mask: true
+    trend: true
+    refit_train_val: true
+  # Fix 1: predict change from last observation (persistence + learned correction)
+  - name: imp_resid_refit
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    residual: true
+    refit_train_val: true
+  # Fix 2: pinball loss weight grows with true PM2.5: 1x below 150, 4x at 400, max 5.5x (>= 525)
+  - name: imp_wloss_refit
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    tail_weight: 3.0
+    refit_train_val: true
+  # Fix 3: rate-of-change input features
+  - name: imp_trend_refit
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    trend: true
+    refit_train_val: true
+  # All three together, transformer and LSTM
+  - name: imp_all_refit
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    residual: true
+    tail_weight: 3.0
+    trend: true
+    refit_train_val: true
+  - name: imp_all_lstm_refit
+    type: neural
+    arch: lstm
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    residual: true
+    tail_weight: 3.0
+    trend: true
+    refit_train_val: true
+
+  - name: imp_wloss1_refit
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    tail_weight: 1.0
+    refit_train_val: true
+  - name: imp_wloss1_lstm_refit
+    type: neural
+    arch: lstm
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    tail_weight: 1.0
+    refit_train_val: true
+
+  # residual + trend (no loss weighting)
+  - name: imp_rt_refit
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    residual: true
+    trend: true
+    refit_train_val: true
+  # residual + trend + mild tail weight ("alert mode")
+  - name: imp_rt_w1_refit
+    type: neural
+    arch: transformer
+    use_weather: true
+    use_mask: true
+    loss: quantile
+    residual: true
+    trend: true
+    tail_weight: 1.0
+    refit_train_val: true
+
+model:
+  lstm:
+    hidden: 64
+    layers: 2
+    dropout: 0.1
+  transformer:
+    d_model: 64
+    nhead: 4
+    layers: 2
+    dropout: 0.1
